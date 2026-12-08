@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+import numpy as np
 import yaml
 from pathlib import Path
 from typing import Dict, Any
@@ -27,6 +28,19 @@ from lerobot.utils.control_utils import sanity_check_dataset_robot_compatibility
 import logging
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+GRIP_LABELS = ("left_grip_active", "right_grip_active")
+
+
+class GripLabeledDataset(LeRobotDataset):
+    teleop: VRTeleop
+
+    def add_frame(self, frame):
+        if GRIP_LABELS[0] in self.features:
+            for key, active in zip(GRIP_LABELS, self.teleop.last_action_grips, strict=True):
+                frame[key] = np.array([active], dtype=np.uint8)
+        super().add_frame(frame)
+
 
 class RecordConfig:
     def __init__(self, cfg: Dict[str, Any]):
@@ -226,26 +240,29 @@ def run_record(record_cfg: RecordConfig):
         action_features = hw_to_dataset_features(robot.action_features, "action")
         obs_features = hw_to_dataset_features(robot.observation_features, "observation", use_video=True)
         dataset_features = {**action_features, **obs_features}
+        grip_features = {key: {"dtype": "uint8", "shape": (1,), "names": None} for key in GRIP_LABELS}
 
         with ExitStack() as resources:
             if record_cfg.resume:
-                dataset = LeRobotDataset(
-                    dataset_name,
-                )
+                dataset = GripLabeledDataset(dataset_name)
 
                 if dataset.meta.info.get("pose_reference") != "ee":
                     raise ValueError("Cannot append EE observations to a dataset with a different pose reference.")
                 if dataset.meta.info.get("control_space") != record_cfg.control_space:
                     raise ValueError("Cannot resume: recorded control_space is missing or differs from config.")
+                if any(key in dataset.features for key in GRIP_LABELS):
+                    dataset_features.update(grip_features)
+                else:
+                    logging.warning("Resuming an older dataset without per-frame grip labels.")
                 sanity_check_dataset_robot_compatibility(dataset, robot, record_cfg.fps, dataset_features)
                 if robot.cameras:
                     dataset.start_image_writer()
             else:
                 # # Create the dataset
-                dataset = LeRobotDataset.create(
+                dataset = GripLabeledDataset.create(
                     repo_id=dataset_name,
                     fps=record_cfg.fps,
-                    features=dataset_features,
+                    features={**dataset_features, **grip_features},
                     robot_type=robot.name,
                     use_videos=True,
                     image_writer_threads=4,
@@ -253,6 +270,7 @@ def run_record(record_cfg: RecordConfig):
                 created_path = dataset.meta.root
                 dataset.meta.info["pose_reference"] = "ee"
                 dataset.meta.info["control_space"] = record_cfg.control_space
+            dataset.teleop = teleop
             resources.callback(dataset.finalize)
             resources.callback(dataset.stop_image_writer)
             if not record_cfg.resume:

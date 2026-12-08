@@ -420,6 +420,10 @@ class VRTeleop(Teleoperator):
     def get_action(self) -> dict[str, Any]:
         action = {}
         with self._target_lock:
+            # Snapshot the mapped arm grips from the same XR update as the targets.
+            self.last_action_grips = tuple(
+                self.init_ee_xyz[arm] is not None for arm in ("left_arm", "right_arm")
+            )
             for side in ("left", "right"):
                 if self.cfg.control_space == "joint":
                     target = self.target_left_q if side == "left" else self.target_right_q
