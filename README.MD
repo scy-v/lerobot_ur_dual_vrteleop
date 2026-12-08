@@ -52,13 +52,15 @@ vr-help
 
 # Tool Commands:
 #   tools-check-dataset   Check local dataset information
+#   tools-robot-state     Read both UR arms (joints, TCP and EE)
+#   tools-ur-calibration  Compare nominal and factory-calibrated joint geometry
 #   tools-check-rs        Retrieve connected RealSense camera serial numbers
 
 # Shell Tools:
 #   map_gripper.sh        Map Gripper Serial Port
 
 # Test Commands:
-#   test-gripper-ctrl     Run gripper control command (operate the gripper)
+#   test-gripper-ctrl     Choose left or right at the prompt to control that gripper
 #   test-ur-freedrive     Run UR freedrive command (enter/exit freedrive mode)
 
 # --------------------------------------------------
@@ -80,6 +82,14 @@ For example, map the gripper to `/dev/ur_left_gripper` and make sure only one gr
 map_gripper.sh ur_left_gripper
 ```
 Next, enter the mapped device into the `left/right_gripper_port` field in `cfg.yaml`.
+
+### 2.3 Load factory kinematic parameters
+
+To account for manufacturing and assembly tolerances, VR teleoperation reads each arm’s factory-calibrated kinematic parameters from its controller at startup and automatically replaces the nominal kinematic parameters in the URDF model. You can also use the following command to compare the parameters.
+
+```bash
+tools-ur-calibration
+```
 
 ## 3. Dataset Recording
 
@@ -103,11 +113,11 @@ huggingface-cli whoami  # Verify successful login
 vr-record
 ```
 
-<!-- <p align="center">
+<p align="center">
   <img src="assets/record.png" alt="Record" width="600">
   <br>
   <b>Figure 1: Record</b>
-</p> -->
+</p>
 
 ## 4. Dataset Replay
 ```bash
@@ -115,14 +125,22 @@ vr-replay # Make sure cfg.yaml is properly configured
 ```
 
 ## 5. Dataset Visualization
+
 ```bash
-vr-visualize # Make sure cfg.yaml is properly configured
+vr-visualize
 ```
-<!-- <p align="center">
+
+<p align="center">
+  <img src="assets/episode_data.png" alt="Episode Data Window" width="600">
+  <br>
+  <b>Figure 2: Episode Data Window</b>
+</p>
+
+<p align="center">
   <img src="assets/visualize.png" alt="Visualization" width="600">
   <br>
-  <b>Figure 2: Visualization</b>
-</p> -->
+  <b>Figure 3: Visualization</b>
+</p>
 
 ## 6. Dataset Appending and Resume
 If you have already recorded a dataset under the specified `repo_id`, set `resume: True` in `cfg.yaml` and enter the dataset name in `resume_dataset` to continue recording new data on the existing dataset. Then, run the following command:
@@ -146,19 +164,19 @@ lerobot-edit-dataset
 1. **Right Controller**
    1. **A Button**: Ends the recording of the current episode.
    2. **B Button**: Resets the environment.
-   3. **Trigger**: Press to control the robot; release to stop control.
-   4. **Grip Button**: Press to close the gripper; release to open it.
+   3. **Trigger**: Each press advances the gripper target: open → half-open → closed → half-open → open.
+   4. **Grip Button**: Hold to move the arm with the controller.
 
 2. **Left Controller**
    1. **X Button**: Restart the recording of the current episode.
    2. **Y Button**: End recording, save data, and exit.
-   3. **Menu Button/Menu+A Button**: Throws an exception and terminates the program, with an option to delete the current recorded data (Y/N).
-   4. **Trigger**: Press to control the robot; release to stop control.
-   5. **Grip Button**: Press to close the gripper; release to open it.
+   3. **Left Menu Button**: Interrupts recording like Ctrl+C. For a new dataset, Y keeps saved episodes and N moves the entire dataset folder to trash. Resumed datasets are kept.
+   4. **Trigger**: Each press advances the gripper target: open → half-open → closed → half-open → open.
+   5. **Grip Button**: Hold to move the arm with the controller.
 
 3. **Recording Procedures**
    1. `Start recording (Trigger and Grip can be used freely)` -> `Press A to end the current episode` -> `Press B to reset the robot (Trigger and Grip allowed)` -> `Press A to finish reset` -> `Press B to start the next episode` -> `Repeat until Y is pressed to exit normally`
-   2. `Start recording (Trigger and Grip can be used freely)` -> `Press Menu to throw an exception and choose whether to delete the recorded data (Y/N), then exit`
+   2. `Start recording (Trigger and Grip can be used freely)` -> `Press the left Menu button to interrupt and exit`
    3. `Start recording (Trigger and Grip can be used freely)` -> `Press Y to finish recording and save data`
 
   
@@ -167,13 +185,13 @@ lerobot-edit-dataset
 <p align="center">
   <img src="assets/dataset.png" alt="dataset" width="600">
   <br>
-  <b>Figure 3: Dataset</b>
+  <b>Figure 4: Dataset</b>
 </p>
 
 <p align="center">
   <img src="assets/dataset_info.png" alt="dataset_info" width="600">
   <br>
-  <b>Figure 4: Dataset Info</b>
+  <b>Figure 5: Dataset Info</b>
 </p>
 
 1. The dataset is by default stored in the `~/.cache/huggingface/lerobot` directory and contains three types of items:

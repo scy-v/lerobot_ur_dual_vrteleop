@@ -11,6 +11,8 @@ Core Commands:
 
 Tool Commands:
   tools-check-dataset   Check local dataset information
+  tools-robot-state     Read actual joints and Cartesian state of both UR arms
+  tools-ur-calibration  Compare nominal and factory-calibrated joint geometry
   tools-check-rs        Retrieve connected RealSense camera serial numbers
 
 Shell Tools:
@@ -18,7 +20,7 @@ Shell Tools:
   check_master_port.sh  Get the Master Arm's Persistent Serial Identifier
 
 Test Commands:
-  test-gripper-ctrl     Run gripper control command (operate the gripper)
+  test-gripper-ctrl     Choose left or right at the prompt to control that gripper
   test-ur-freedrive     Run UR freedrive command (enter/exit freedrive mode)
 
 --------------------------------------------------

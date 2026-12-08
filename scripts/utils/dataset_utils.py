@@ -1,7 +1,17 @@
+import numpy as np
 import logging
 import re
 from pathlib import Path
 from datetime import datetime
+
+def episode_rows(dataset, episode_index):
+    # A cached parquet shard can include other episodes even when episodes=[index].
+    column = dataset.hf_dataset.select_columns("episode_index").with_format("numpy")["episode_index"]
+    rows = np.flatnonzero(np.asarray(column) == episode_index)
+    if not rows.size:
+        raise ValueError(f"Episode {episode_index} has no loaded frames.")
+    return rows.tolist()
+
 
 def generate_dataset_name(cfg):
     """

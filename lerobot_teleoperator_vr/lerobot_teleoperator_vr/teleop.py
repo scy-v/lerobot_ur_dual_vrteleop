@@ -14,14 +14,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import ExitStack
 import logging
 from pathlib import Path
 from typing import Any, Dict
 import webbrowser
+import xml.etree.ElementTree as ET
 import yaml
 import placo
 import time
 from lerobot.teleoperators.teleoperator import Teleoperator
+from scripts.tools.read_ur_calibration import JOINTS, joint_origins, read_calibration
 from .config_teleop import VRTeleopConfig
 from rtde_receive import RTDEReceiveInterface
 from xrobotoolkit_teleop.common.xr_client import XrClient
@@ -54,16 +57,27 @@ DEFAULT_MANIPULATOR_CONFIG = {
     },
 }
 
-ARM_MAP = {
-    "left_arm": {
-        "last": "_last_left_trigger_val",
-        "pos": "left_gripper_pos",
-    },
-    "right_arm": {
-        "last": "_last_right_trigger_val",
-        "pos": "right_gripper_pos",
-    },
-}
+def calibrated_urdf(path, left_ip, right_ip):
+    root = ET.parse(path).getroot()
+    for side, host in (("left", left_ip), ("right", right_ip)):
+        try:
+            calibration = read_calibration(host)
+            if calibration["calibration_status"] != 2:
+                raise ValueError(f"Unexpected calibration status {calibration['calibration_status']}")
+            for name, transform in zip(JOINTS, joint_origins(calibration)):
+                joint_name = f"{side}_{name}_joint"
+                joint = root.find(f"joint[@name='{joint_name}'][@type='revolute']")
+                if joint is None or joint.find("origin") is None:
+                    raise ValueError(f"Missing revolute joint origin for {joint_name} in {path}")
+                origin = joint.find("origin")
+                rpy = R.from_matrix(transform[:3, :3]).as_euler("xyz")
+                origin.set("xyz", " ".join(map(str, transform[:3, 3])))
+                origin.set("rpy", " ".join(map(str, rpy)))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Cannot load {side} UR calibration from {host}: {exc}") from exc
+        logger.info("Loaded %s UR factory calibration from %s", side, host)
+    return ET.tostring(root, encoding="unicode")
+
 
 class VRTeleop(Teleoperator):
     """
@@ -77,28 +91,55 @@ class VRTeleop(Teleoperator):
         super().__init__(config)
         self.xr_client = config.xr_client
         self.cfg = config
+        scale = config.scale_factor
+        if isinstance(scale, (int, float)):
+            # Legacy scalar configs scaled translation only.
+            scale = [scale, scale, scale, 1.0, 1.0, 1.0]
+        self._motion_scale = np.asarray(scale, dtype=float)
+        if self._motion_scale.shape != (6,) or not np.isfinite(self._motion_scale).all():
+            raise ValueError("scale_factor must contain six finite values: x, y, z, rx, ry, rz")
+        if type(config.release_pose_update_frames) is not int or config.release_pose_update_frames < 1:
+            raise ValueError("release_pose_update_frames must be a positive integer")
         self._arm = {}
         self.effector_task = {}
         self.init_ee_xyz = {}
-        self.last_target_ee = {}
+        if config.control_space not in ("joint", "cartesian", "force"):
+            raise ValueError(f"Unsupported control space: {config.control_space}")
+        self.target_tcp_pose_base = {}
+        self._target_lock = threading.Lock()
         self.init_ee_quat = {}
         self.init_controller_xyz = {}
         self.init_controller_quat = {}
         self._is_connected = False
         self._stop_event = threading.Event()
-        self._last_left_trigger_val = 1.0
-        self._last_right_trigger_val = 1.0
-        self.delta_xyz_left_base = np.zeros(3)
-        self.delta_rot_angle_axis_left_base = np.array([0.0, 0.0, 0.0])
-        self.delta_xyz_right_base = np.zeros(3)
-        self.delta_rot_angle_axis_right_base = np.array([0.0, 0.0, 0.0])
+        self._update_thread = None
+        midpoint = (config.open_position + config.close_position) / 2
+        self._gripper_cycle = (config.open_position, midpoint, config.close_position, midpoint)
         self.manipulator_config = DEFAULT_MANIPULATOR_CONFIG
-        self.R_headset_world = R.from_euler('ZYX', self.cfg.R_headset_world, degrees=True).as_matrix()
+        self.controller_config = self.manipulator_config
+        rotation = R.from_euler('ZYX', config.R_headset_world, degrees=True)
+        if config.operator_facing == "opposite_direction":
+            self.controller_config = {
+                "left_arm": self.manipulator_config["right_arm"],
+                "right_arm": self.manipulator_config["left_arm"],
+            }
+            rotation = R.from_euler("Z", 180, degrees=True) * rotation
+        elif config.operator_facing != "same_direction":
+            raise ValueError(f"Unknown operator_facing: {config.operator_facing!r}")
+        self.R_headset_world = rotation.as_matrix()
         self.robot_urdf_path = Path(__file__).parents[2] / self.cfg.robot_urdf_path
     
+    def _motion_keys(self, side):
+        if self.cfg.control_space == "joint":
+            return [f"{side}_joint_{i}.pos" for i in range(1, 7)]
+        return [f"{side}_target_tcp_pose.{axis}" for axis in ("x", "y", "z", "rx", "ry", "rz")]
+
     @property
     def action_features(self) -> dict:
-        return {}
+        return {
+            key: float for side in ("left", "right")
+            for key in (*self._motion_keys(side), f"{side}_gripper_position")
+        }
 
     @property
     def feedback_features(self) -> dict:
@@ -113,12 +154,11 @@ class VRTeleop(Teleoperator):
         pass
 
     def connect(self) -> None:
+        self._check_placo_setup()
+
         # Connect to robot
         self._arm['left_rtde_r'] = self._check_ur_connection(self.cfg.left_robot_ip, "left")
         self._arm['right_rtde_r'] = self._check_ur_connection(self.cfg.right_robot_ip, "right")
-        
-        # Check Placo Setup
-        self._check_placo_setup()
         
         # Check End-effector Setup
         self._check_endeffector_setup()
@@ -131,7 +171,9 @@ class VRTeleop(Teleoperator):
             self._start_placo_visualizer()
 
         # Start qpos update thread from xrclient
-        threading.Thread(target=self._start_qpos_update, daemon=True).start()
+        self._stop_event.clear()
+        self._update_thread = threading.Thread(target=self._start_qpos_update, daemon=True)
+        self._update_thread.start()
 
         # Check completed
         self._is_connected = True
@@ -144,14 +186,11 @@ class VRTeleop(Teleoperator):
             self.effector_task[name].configure(f"{name}_frame", "soft", 1.0)
             manipulability = self.solver.add_manipulability_task(config["link_name"], "both", 1.0)
             manipulability.configure(f"{name}_manipulability", "soft", 5e-2)
-            self.init_ee_xyz[name] = np.array([0, 0, 0])
-            self.init_ee_quat[name] = np.array([1, 0, 0, 0])
-            self.init_controller_xyz[name] = np.array([0, 0, 0])
-            self.init_controller_quat[name] = np.array([1, 0, 0, 0])
 
     def _check_placo_setup(self):
         # Placo Setup
-        self.placo_robot = placo.RobotWrapper(str(self.robot_urdf_path))
+        model = calibrated_urdf(self.robot_urdf_path, self.cfg.left_robot_ip, self.cfg.right_robot_ip)
+        self.placo_robot = placo.RobotWrapper(str(self.robot_urdf_path), 0, model)
         self.solver = placo.KinematicsSolver(self.placo_robot)
         self.solver.dt = self.cfg.servo_time
         self.solver.mask_fbase(True)
@@ -164,35 +203,27 @@ class VRTeleop(Teleoperator):
         self.placo_robot.state.q[7:13] = left_qpos_init
         self.placo_robot.state.q[13:19] = right_qpos_init
 
+        self.placo_robot.update_kinematics()
+        self._reset_effector_targets()
         self.target_left_q = left_qpos_init.copy()
         self.target_right_q = right_qpos_init.copy()
-        self.left_gripper_pos = self.cfg.open_position
-        self.right_gripper_pos = self.cfg.open_position
 
     def _check_ur_connection(self, robot_ip: str, arm_name: str):
+        receiver = RTDEReceiveInterface(robot_ip)
         try:
-            logger.info(f"\n===== [ROBOT] Connecting to {arm_name} UR robot =====")
-            rtde_r = RTDEReceiveInterface(robot_ip)
+            if len(receiver.getActualQ()) != 6:
+                raise RuntimeError(f"Invalid joint feedback from {arm_name} UR")
+        except BaseException:
+            receiver.disconnect()
+            raise
+        return receiver
 
-            joint_positions = rtde_r.getActualQ()
-            if joint_positions is not None and len(joint_positions) == 6:
-                formatted_joints = [round(j, 4) for j in joint_positions]
-                logger.info(f"[ROBOT] Current {arm_name} UR joint positions: {formatted_joints}")
-                logger.info(f"===== [ROBOT] {arm_name} UR connected successfully =====\n")
-            else:
-                logger.info(f"===== [ERROR] Failed to read {arm_name} UR joint positions. Check connection or remote control mode =====")
-
-        except Exception as e:
-            logger.info(f"===== [ERROR] Failed to connect to {arm_name} UR robot =====")
-            logger.info(f"Exception: {e}\n")
-
-        return rtde_r
-    
     def _start_qpos_update(self):
         while not self._stop_event.is_set():
             try:
                 start = time.perf_counter()
-                self._update_robot_qpos_from_xr()
+                with self._target_lock:
+                    self._update_robot_qpos_from_xr()
                 elapsed = time.perf_counter() - start
                 time.sleep(max(0, 1/self.cfg.fps - elapsed))
             except Exception as e:
@@ -222,74 +253,59 @@ class VRTeleop(Teleoperator):
                 self.effector_task[name].T_world_frame,
             )
 
-    def _get_base_to_world_transform(self, base_link_name: str = "base_link"):
-        """
-        Get the transformation matrix from base_link_name to world link.
-        """
-        try:
-            T_world_base = self.placo_robot.get_T_world_frame(base_link_name)
-            return T_world_base
-        except Exception as e:
-            logger.error(f"Failed to get transformation for {base_link_name}: {e}")
-            return None
-        
-    def _reset_ee_pose(self):
-        self.delta_xyz_left_base = np.zeros(3)
-        self.delta_rot_angle_axis_left_base = np.array([0.0, 0.0, 0.0])
-        self.delta_xyz_right_base = np.zeros(3)
-        self.delta_rot_angle_axis_right_base = np.array([0.0, 0.0, 0.0])
+    def _set_effector_target(self, arm_name, target_world):
+        self.effector_task[arm_name].T_world_frame = target_world
+        if self.cfg.control_space != "joint":
+            base_link = self.manipulator_config[arm_name]["base_link"]
+            world_base = self.placo_robot.get_T_world_frame(base_link)
+            base_target = np.linalg.inv(world_base) @ target_world
+            self.target_tcp_pose_base[arm_name] = np.concatenate((
+                base_target[:3, 3], R.from_matrix(base_target[:3, :3]).as_rotvec()
+            ))
 
-    def _update_arm_deltas(self, arm_name, target_xyz, target_quat):
-        delta_xyz = target_xyz - self.last_target_ee[arm_name][:3]
-        delta_rot_angle_axis = quat_diff_as_angle_axis(self.last_target_ee[arm_name][3:], target_quat)
-        self.last_target_ee[arm_name] = np.concatenate([target_xyz, target_quat])
+    def _release_target(self, arm_name, current_ee):
+        remaining = self._release_updates_remaining[arm_name]
+        total = self.cfg.release_pose_update_frames
+        if remaining == 1:
+            return current_ee
+        if remaining == total:
+            previous = self.effector_task[arm_name].T_world_frame
+            self._release_error[arm_name] = (
+                previous[:3, 3] - current_ee[:3, 3],
+                R.from_matrix(previous[:3, :3] @ current_ee[:3, :3].T).as_rotvec(),
+            )
+            return previous
 
-        base_name = self.manipulator_config[arm_name]["base_link"]
-        delta_xyz_attr = f"delta_xyz_{arm_name.split('_')[0]}_base"
-        delta_rot_attr = f"delta_rot_angle_axis_{arm_name.split('_')[0]}_base"
-
-        T_world_base = self._get_base_to_world_transform(base_name)
-        R_inv = T_world_base[:3, :3].T
-
-        setattr(self, delta_xyz_attr, R_inv @ delta_xyz)
-        setattr(self, delta_rot_attr, R_inv @ delta_rot_angle_axis)
+        # Fade the initial world-frame error against fresh feedback each tick.
+        fraction = (remaining - 1) / (total - 1)
+        weight = fraction**2 * (3 - 2 * fraction)
+        translation, rotvec = self._release_error[arm_name]
+        target = current_ee.copy()
+        target[:3, 3] += weight * translation
+        target[:3, :3] = R.from_rotvec(weight * rotvec).as_matrix() @ current_ee[:3, :3]
+        return target
 
     def _update_robot_qpos_from_xr(self):
-        current_q_left_actual = self._arm["left_rtde_r"].getActualQ()
-        current_q_right_actual = self._arm["right_rtde_r"].getActualQ()
-        self.placo_robot.state.q[7:13] = np.array(current_q_left_actual)
-        self.placo_robot.state.q[13:19] = np.array(current_q_right_actual)
+        for side, joint_slice in (("left", slice(7, 13)), ("right", slice(13, 19))):
+            receiver = self._arm[f"{side}_rtde_r"]
+            self.placo_robot.state.q[joint_slice] = receiver.getActualQ()
 
         self.placo_robot.update_kinematics()
         for arm_name, config in self.manipulator_config.items():
-            xr_grip_val = self.xr_client.get_key_value_by_name(config["control_trigger"])
+            controller = self.controller_config[arm_name]
+            xr_grip_val = self.xr_client.get_key_value_by_name(controller["control_trigger"])
             active = xr_grip_val > (1.0 - CONTROLLER_DEADZONE)
-            trigger_val = self.xr_client.get_key_value_by_name(config["gripper_trigger"])
+            trigger_val = self.xr_client.get_key_value_by_name(controller["gripper_trigger"])
             if self.cfg.trigger_reverse:
                 trigger_val = self.cfg.open_position - trigger_val
-            if trigger_val < self.cfg.trigger_threshold:
-                trigger_val = self.cfg.close_position
-            else:
-                trigger_val = self.cfg.open_position
-
-            last_attr = ARM_MAP[arm_name]["last"]
-            pos_attr = ARM_MAP[arm_name]["pos"]
-
-            last_trigger = getattr(self, last_attr)
-            gripper_pos = getattr(self, pos_attr)
-
-            if last_trigger == 1 and trigger_val == 0:
-                gripper_pos = (
-                    self.cfg.close_position
-                    if gripper_pos == self.cfg.open_position
-                    else self.cfg.open_position
-                )
-
-            setattr(self, pos_attr, gripper_pos)
-            setattr(self, last_attr, trigger_val)
+            pressed = trigger_val < self.cfg.trigger_threshold
+            if pressed and not self._trigger_pressed[arm_name]:
+                self._gripper_step[arm_name] = (self._gripper_step[arm_name] + 1) % len(self._gripper_cycle)
+            self._trigger_pressed[arm_name] = pressed
 
             if active:
                 if self.init_ee_xyz[arm_name] is None:
+                    self._release_updates_remaining[arm_name] = self.cfg.release_pose_update_frames
                     # First activation: store current EE pose as initial
                     # Get current EE pose from Placo model based on actual joint angles
                     T_world_ee_current = self.placo_robot.get_T_world_frame(config["link_name"])
@@ -299,7 +315,7 @@ class VRTeleop(Teleoperator):
                     #     f"{arm_name} activated. Current EE xyz: {self.init_ee_xyz[arm_name]}, quat: {self.init_ee_quat[arm_name]}."
                     # )
 
-                xr_pose = self.xr_client.get_pose_by_name(config["pose_source"])
+                xr_pose = self.xr_client.get_pose_by_name(controller["pose_source"])
                 delta_xyz, delta_rot_angle_axis = self._process_xr_pose(xr_pose, arm_name)
                 target_xyz, target_quat = apply_delta_pose(
                     self.init_ee_xyz[arm_name],
@@ -310,31 +326,22 @@ class VRTeleop(Teleoperator):
 
                 target_transform = tf.quaternion_matrix(target_quat)
                 target_transform[:3, 3] = target_xyz
-                self.effector_task[arm_name].T_world_frame = target_transform
+                self._set_effector_target(arm_name, target_transform)
 
-                if self.last_target_ee[arm_name] is None:
-                    self.last_target_ee[arm_name] = np.concatenate([target_xyz, target_quat])
-
-                if arm_name in ["left_arm", "right_arm"]:
-                    self._update_arm_deltas(arm_name, target_xyz, target_quat)
-
-            else:  # Not active
-                if self.init_ee_xyz[arm_name] is not None:
-                    # print(f"{arm_name} deactivated.")
-                    self.init_ee_xyz[arm_name] = None
-                    self.init_ee_quat[arm_name] = None
-                    self.init_controller_xyz[arm_name] = None
-                    self.last_target_ee[arm_name] = None
-                    self.init_controller_quat[arm_name] = None
-                    self._reset_ee_pose()
-                    T_world_ee_current = self.placo_robot.get_T_world_frame(config["link_name"])
-                    self.effector_task[arm_name].T_world_frame = T_world_ee_current
+            elif self._release_updates_remaining[arm_name] > 0:
+                current_ee = self.placo_robot.get_T_world_frame(config["link_name"])
+                self._set_effector_target(arm_name, self._release_target(arm_name, current_ee))
+                self._release_updates_remaining[arm_name] -= 1
+                self.init_ee_xyz[arm_name] = None
+                self.init_ee_quat[arm_name] = None
+                self.init_controller_xyz[arm_name] = None
+                self.init_controller_quat[arm_name] = None
 
         try:
-            self.solver.solve(True)
-
-            self.target_left_q = self.placo_robot.state.q[7:13].copy()
-            self.target_right_q = self.placo_robot.state.q[13:19].copy()
+            if self.cfg.control_space == "joint":
+                self.solver.solve(True)
+                self.target_left_q = self.placo_robot.state.q[7:13].copy()
+                self.target_right_q = self.placo_robot.state.q[13:19].copy()
             if self.cfg.visualize_placo and hasattr(self, "placo_vis"):
                 self.placo_vis.display(self.placo_robot.state.q)
                 for name, config in self.manipulator_config.items():
@@ -350,9 +357,27 @@ class VRTeleop(Teleoperator):
             print(f"An unexpected error occurred in IK: {e}. Returning last known good joint positions.")
 
     def reset_placo_effector(self):
+        with self._target_lock:
+            self.target_left_q = np.array(self._arm["left_rtde_r"].getActualQ())
+            self.target_right_q = np.array(self._arm["right_rtde_r"].getActualQ())
+            self.placo_robot.state.q[7:13] = self.target_left_q
+            self.placo_robot.state.q[13:19] = self.target_right_q
+            self.placo_robot.update_kinematics()
+            self._reset_effector_targets()
+
+    def _reset_effector_targets(self):
+        self._gripper_step = dict.fromkeys(self.manipulator_config, 0)
+        # Require a release before accepting a trigger held across reset.
+        self._trigger_pressed = dict.fromkeys(self.manipulator_config, True)
+        self._release_updates_remaining = dict.fromkeys(self.manipulator_config, 0)
+        self._release_error = {}
         for name, config in self.manipulator_config.items():
             T_world_ee_current = self.placo_robot.get_T_world_frame(config["link_name"])
-            self.effector_task[name].T_world_frame = T_world_ee_current
+            self._set_effector_target(name, T_world_ee_current)
+            self.init_controller_xyz[name] = None
+            self.init_controller_quat[name] = None
+            self.init_ee_xyz[name] = None
+            self.init_ee_quat[name] = None
             
     def _process_xr_pose(self, xr_pose, arm_name: str):
         """Process the current XR controller pose, similar to MujocoTeleopController."""
@@ -381,8 +406,9 @@ class VRTeleop(Teleoperator):
             delta_xyz = np.zeros(3)
             delta_rot = np.array([0.0, 0.0, 0.0])  # Angle-axis
         else:
-            delta_xyz = (controller_xyz - self.init_controller_xyz[arm_name]) * self.cfg.scale_factor
+            delta_xyz = (controller_xyz - self.init_controller_xyz[arm_name]) * self._motion_scale[:3]
             delta_rot = quat_diff_as_angle_axis(self.init_controller_quat[arm_name], controller_quat)
+            delta_rot *= self._motion_scale[3:]
         return delta_xyz, delta_rot
     
     def calibrate(self) -> None:
@@ -393,31 +419,29 @@ class VRTeleop(Teleoperator):
 
     def get_action(self) -> dict[str, Any]:
         action = {}
-        for name in ["left", "right"]:
-            for i in range(6):
-                action[f"{name}_joint_{i+1}.pos"] = self.target_left_q[i] if name == "left" else self.target_right_q[i]
-            for i, axis in enumerate(["x", "y", "z"]):
-                action[f"{name}_ee_delta_{axis}"] = self.delta_xyz_left_base[i] if name == "left" else self.delta_xyz_right_base[i]
-            for i, axis in enumerate(["rx", "ry", "rz"]):
-                action[f"{name}_ee_delta_{axis}"] = self.delta_rot_angle_axis_left_base[i] if name == "left" else self.delta_rot_angle_axis_right_base[i]
-            action[f"{name}_gripper_position"] = self.left_gripper_pos if name == "left" else self.right_gripper_pos
+        with self._target_lock:
+            for side in ("left", "right"):
+                if self.cfg.control_space == "joint":
+                    target = self.target_left_q if side == "left" else self.target_right_q
+                else:
+                    target = self.target_tcp_pose_base[f"{side}_arm"]
+                action.update(zip(self._motion_keys(side), target))
+                action[f"{side}_gripper_position"] = self._gripper_cycle[self._gripper_step[f"{side}_arm"]]
         return action
 
     def send_feedback(self, feedback: dict[str, Any]) -> None:
         pass
 
     def disconnect(self) -> None:
-        if not self.is_connected:
-            return
-        
-        # Disconnect UR robots
-        self._arm["left_rtde_r"].disconnect()
-        self._arm["right_rtde_r"].disconnect()
-
-        # Disconnect all threads
         self._stop_event.set()
+        if self._update_thread is not None:
+            self._update_thread.join()
+        with ExitStack() as cleanup:
+            for receiver in self._arm.values():
+                cleanup.callback(receiver.disconnect)
+        self._arm.clear()
+        self._is_connected = False
 
-        logger.info(f"[INFO] ===== All {self.name} connections have been closed =====")
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(message)s')
@@ -434,6 +458,8 @@ if __name__ == "__main__":
             self.fps = cfg["fps"]
             self.scale_factor = teleop["scale_factor"]
             self.R_headset_world = teleop["R_headset_world"]
+            self.operator_facing = teleop.get("operator_facing", "same_direction")
+            self.release_pose_update_frames = teleop.get("release_pose_update_frames", 1)
             # robot config
             self.left_robot_ip = robot_cfg["left_robot_ip"]
             self.right_robot_ip = robot_cfg["right_robot_ip"]
@@ -447,7 +473,7 @@ if __name__ == "__main__":
             self.close_position = gripper_cfg["close_position"]
             self.open_position = gripper_cfg["open_position"]
 
-    with open(Path(__file__).parent / "config" / "cfg.yaml", "r") as f:
+    with open(Path(__file__).resolve().parents[2] / "scripts" / "config" / "cfg.yaml", "r") as f:
         cfg = yaml.safe_load(f)
 
     record_cfg = RecordConfig(cfg["record"])
@@ -464,6 +490,8 @@ if __name__ == "__main__":
         fps=record_cfg.fps,
         scale_factor=record_cfg.scale_factor,
         R_headset_world=record_cfg.R_headset_world,
+        operator_facing=record_cfg.operator_facing,
+        release_pose_update_frames=record_cfg.release_pose_update_frames,
         robot_urdf_path=record_cfg.robot_urdf_path,
         visualize_placo=record_cfg.visualize_placo,
         control_mode="vrteleop",

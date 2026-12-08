@@ -1,7 +1,8 @@
 <?xml version="1.0" ?>
 <robot name="dual_ur5e_robot">
 
-  <!-- World Link -->
+  <!-- Base centers are 0.45 m apart. Each native UR base +Z
+       tilts 45 degrees outward. The base_link to base joints add pi yaw. -->
   <link name="base_link"/>
 
   <!-- =================================================================================== -->
@@ -11,7 +12,7 @@
   <joint name="world_to_right_arm_base" type="fixed">
     <parent link="base_link"/>
     <child link="right_base_link"/>
-    <origin xyz="-0.00000000 -0.21000000 0.66800000" rpy="2.09439014 -0.00068964 -0.00039816"/>
+    <origin xyz="0 -0.225 0.668" rpy="0.7853981633974483 0 0"/>
   </joint>
 
   <transmission name="right_shoulder_pan_trans">
@@ -302,7 +303,7 @@
 
   <link name="right_tcp"/>
   <joint name="right_tool0-tcp" type="fixed">
-    <origin rpy="0 0 0" xyz="0 0 0.24"/>
+    <origin rpy="0 0 0" xyz="0 0 0"/>
     <parent link="right_tool0"/>
     <child link="right_tcp"/>
   </joint>
@@ -314,7 +315,7 @@
   <joint name="world_to_left_arm_base" type="fixed">
     <parent link="base_link"/>
     <child link="left_base_link"/>
-    <origin xyz="0.00000000 0.21000000 0.66800000" rpy="2.09439014 0.00068964 -3.14119450"/>
+    <origin xyz="0 0.225 0.668" rpy="0.7853981633974483 0 3.141592653589793"/>
   </joint>
 
   <transmission name="left_shoulder_pan_trans">
@@ -605,7 +606,7 @@
 
   <link name="left_tcp"/>
   <joint name="left_tool0-tcp" type="fixed">
-    <origin rpy="0 0 0" xyz="0 0 0.24"/>
+    <origin rpy="0 0 0" xyz="0 0 0"/>
     <parent link="left_tool0"/>
     <child link="left_tcp"/>
   </joint>

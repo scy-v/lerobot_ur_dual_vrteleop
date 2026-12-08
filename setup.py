@@ -9,6 +9,7 @@ setup(
     python_requires=">=3.10",
     packages=find_packages(where=".", include=["scripts", "scripts.*"]),
     include_package_data=True,
+    package_data={"scripts": ["config/cfg.yaml"]},
     install_requires=[
     "send2trash"
     ],
@@ -24,6 +25,8 @@ setup(
 
             # tools commands (helper tools)
             "tools-check-dataset = scripts.tools.check_dataset_info:main",
+            "tools-robot-state = scripts.tools.read_robot_state:main",
+            "tools-ur-calibration = scripts.tools.read_ur_calibration:main",
             "tools-check-rs = scripts.tools.rs_devices:main",
 
             # test commands (testing scripts)

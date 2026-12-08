@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import yaml
 from pathlib import Path
 from typing import Dict, Any
@@ -21,7 +22,7 @@ import termios, sys
 from xrobotoolkit_teleop.common.xr_client import XrClient
 from lerobot.utils.constants import HF_LEROBOT_HOME
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.utils import hw_to_dataset_features
+from lerobot.datasets.utils import hw_to_dataset_features, write_info
 from lerobot.utils.control_utils import sanity_check_dataset_robot_compatibility
 import logging
 
@@ -47,8 +48,10 @@ class RecordConfig:
         teleop_robot = teleop["robot"]
         teleop_placo = teleop["placo"]
         teleop_gripper = teleop["gripper"]
-        self.scale_factor: float = teleop["scale_factor"]
+        self.scale_factor: list[float] | float = teleop["scale_factor"]
         self.control_mode: str = teleop.get("control_mode", "vrteleop")
+        self.operator_facing: str = teleop.get("operator_facing", "same_direction")
+        self.release_pose_update_frames = teleop.get("release_pose_update_frames", 1)
         self.R_headset_world: list[float] = teleop["R_headset_world"]
         self.left_robot_ip: str = teleop_robot["left_robot_ip"]
         self.right_robot_ip: str = teleop_robot["right_robot_ip"]
@@ -61,22 +64,15 @@ class RecordConfig:
         self.open_position: float = teleop_gripper["open_position"]
 
         # robot config
-        robot_gripper = robot["gripper"]
+        self.robot_settings = robot
         self.left_robot_ip: str = robot["left_robot_ip"]
         self.right_robot_ip: str = robot["right_robot_ip"]
         self.left_init_joints: list[float] = robot["left_init_joints"]
         self.right_init_joints: list[float] = robot["right_init_joints"]
-        self.robot_servo_time: float = robot["servo_time"]
-        self.gain: float = robot["gain"]
-        self.lookahead_time: float = robot["lookahead_time"]
-        self.use_gripper: bool = robot_gripper["use_gripper"]
-        self.close_threshold: float = robot_gripper["close_threshold"]
-        self.gripper_bin_threshold: float = robot_gripper["gripper_bin_threshold"]
-        self.gripper_reverse: bool = robot_gripper["gripper_reverse"]
-        self.left_gripper_port: int = robot_gripper["left_gripper_port"]
-        self.right_gripper_port: int = robot_gripper["right_gripper_port"]
-        self.control_space: str = robot.get("control_space", "joint") # can be "joint" or "cartesian"
-        
+        self.reset_joint_speed = float(robot.get("reset_joint_speed", 0.525))
+        self.reset_joint_acceleration = float(robot.get("reset_joint_acceleration", 0.7))
+        self.control_space = robot.get("control_space", "joint")
+
         # task config
         self.num_episodes: int = task.get("num_episodes", 1)
         self.display: bool = task.get("display", True)
@@ -87,7 +83,7 @@ class RecordConfig:
         # time config
         self.episode_time_sec: int = time.get("episode_time_sec", 60)
         self.reset_time_sec: int = time.get("reset_time_sec", 10)
-        self.save_mera_period: int = time.get("save_mera_period", 1)
+        self.save_meta_period: int = time.get("save_meta_period", time.get("save_mera_period", 1))
 
         # cameras config
         self.left_wrist_cam_serial: str = cam["left_wrist_cam_serial"]
@@ -103,8 +99,8 @@ def handle_incomplete_dataset(dataset_path):
     if dataset_path.exists():
         logging.info(f"====== [WARNING] Detected an incomplete dataset folder: {dataset_path} ======")
         termios.tcflush(sys.stdin, termios.TCIFLUSH)
-        ans = input("Do you want to delete it? (y/n): ").strip().lower()
-        if ans == "y":
+        ans = input(f"Keep dataset {dataset_path} with saved episodes? [Y/n] (n moves the whole folder to trash): ").strip().lower()
+        if ans == "n":
             logging.info(f"====== [DELETE] Removing folder: {dataset_path} ======")
             send2trash(str(dataset_path))  # send to trash instead of permanent delete
             logging.info("====== [DONE] Incomplete dataset folder deleted successfully. ======")
@@ -113,7 +109,10 @@ def handle_incomplete_dataset(dataset_path):
 
 def listen_xrclient(xr_client: XrClient, events: Dict[str, Any], stop_signal: threading.Event):
     while not stop_signal.is_set():
-        # Listen for VR input events and update the events dictionary
+        if xr_client.get_button_state_by_name("left_menu_button"):
+            os.kill(os.getpid(), signal.SIGINT)
+            return
+
         if xr_client.get_button_state_by_name("A"):
             events["exit_early"] = True
 
@@ -124,30 +123,47 @@ def listen_xrclient(xr_client: XrClient, events: Dict[str, Any], stop_signal: th
         if xr_client.get_button_state_by_name("Y"):
             events["stop_recording"] = True
             events["exit_early"] = True
-        if xr_client.get_button_state_by_name("left_menu_button"):
-            events["keyboard_interrupt"] = True
         time.sleep(0.1)
 
 def ensure_events_flag(events: Dict[str, Any], flag: bool = False):
     events["rerecord_episode"] = flag
     events["exit_early"] = flag
 
-def check_keyboard_interrupt(events: Dict[str, Any]):
-    if events["keyboard_interrupt"]:
-        os.kill(os.getpid(), signal.SIGINT)
-
-def reset_to_init_joints(record_cfg: RecordConfig, robot: UR, teleop: VRTeleop, first_time: bool = True):
+def move_to_init_joints(record_cfg: RecordConfig, robot: UR):
+    if record_cfg.debug:
+        return
     logging.info(f"Resetting to initial joint positions: {record_cfg.left_init_joints}, {record_cfg.right_init_joints}")
-    robot.arm["left_rtde_c"].servoStop()
-    robot.arm["right_rtde_c"].servoStop()
-    robot.arm["left_rtde_c"].moveJ(record_cfg.left_init_joints)
-    robot.arm["right_rtde_c"].moveJ(record_cfg.right_init_joints)
-    if not first_time:
-        teleop.reset_placo_effector()
-    time.sleep(0.5)
-    logging.info("Reached initial position.")
+    robot.stop_force()
+    for arm in ("left", "right"):
+        robot.arm[f"{arm}_rtde_c"].servoStop()
+    for arm, joints in (("left", record_cfg.left_init_joints), ("right", record_cfg.right_init_joints)):
+        controller = robot.arm[f"{arm}_rtde_c"]
+        if not controller.moveJ(joints, record_cfg.reset_joint_speed, record_cfg.reset_joint_acceleration):
+            raise RuntimeError(f"Failed to reset {arm} UR to its initial joint positions.")
+
+
+def zero_ft_after_reset(record_cfg: RecordConfig, robot: UR):
+    if not record_cfg.debug:
+        time.sleep(0.5)
+        robot.reapply_payloads_and_zero_ft_sensors()
+
+
+def reset_to_init_joints(record_cfg: RecordConfig, robot: UR, teleop: VRTeleop):
+    move_to_init_joints(record_cfg, robot)
+    teleop.reset_placo_effector()
+    robot.reset_grippers(record_cfg.open_position)
+    zero_ft_after_reset(record_cfg, robot)
+
+
+def run_control_loop(robot, **kwargs):
+    try:
+        record_loop(robot=robot, **kwargs)
+    finally:
+        robot.stop_force()
+
 
 def run_record(record_cfg: RecordConfig):
+    created_path = None
     try:
         dataset_name, data_version = generate_dataset_name(record_cfg)
 
@@ -192,25 +208,15 @@ def run_record(record_cfg: RecordConfig):
             fps=record_cfg.fps,
             scale_factor=record_cfg.scale_factor,
             R_headset_world=record_cfg.R_headset_world,
+            operator_facing=record_cfg.operator_facing,
+            release_pose_update_frames=record_cfg.release_pose_update_frames,
             robot_urdf_path=record_cfg.robot_urdf_path,
             visualize_placo=record_cfg.visualize_placo,
+            control_space=record_cfg.control_space,
             control_mode=record_cfg.control_mode)
         
-        robot_config = URConfig(
-            left_robot_ip=record_cfg.left_robot_ip,
-            right_robot_ip=record_cfg.right_robot_ip,
-            gain=record_cfg.gain,
-            servo_time=record_cfg.robot_servo_time,
-            lookahead_time=record_cfg.lookahead_time,
-            left_gripper_port=record_cfg.left_gripper_port,
-            right_gripper_port=record_cfg.right_gripper_port,
-            cameras = camera_config,
-            debug = record_cfg.debug,
-            close_threshold = record_cfg.close_threshold,
-            use_gripper = record_cfg.use_gripper,
-            gripper_reverse = record_cfg.gripper_reverse,
-            gripper_bin_threshold = record_cfg.gripper_bin_threshold,
-            control_space = record_cfg.control_space
+        robot_config = URConfig.from_robot_settings(
+            record_cfg.robot_settings, cameras=camera_config, debug=record_cfg.debug
         )
         # Initialize the robot and teleoperator
         robot = UR(robot_config)
@@ -221,84 +227,68 @@ def run_record(record_cfg: RecordConfig):
         obs_features = hw_to_dataset_features(robot.observation_features, "observation", use_video=True)
         dataset_features = {**action_features, **obs_features}
 
-        if record_cfg.resume:
-            dataset = LeRobotDataset(
-                dataset_name,
-            )
+        with ExitStack() as resources:
+            if record_cfg.resume:
+                dataset = LeRobotDataset(
+                    dataset_name,
+                )
 
-            if hasattr(robot, "cameras") and len(robot.cameras) > 0:
-                dataset.start_image_writer()
-            sanity_check_dataset_robot_compatibility(dataset, robot, record_cfg.fps, dataset_features)
-        else:
-            # # Create the dataset
-            dataset = LeRobotDataset.create(
-                repo_id=dataset_name,
-                fps=record_cfg.fps,
-                features=dataset_features,
-                robot_type=robot.name,
-                use_videos=True,
-                image_writer_threads=4,
-            )
-        # Set the episode metadata buffer size to 1, so that each episode is saved immediately
-        dataset.meta.metadata_buffer_size = record_cfg.save_mera_period
+                if dataset.meta.info.get("pose_reference") != "ee":
+                    raise ValueError("Cannot append EE observations to a dataset with a different pose reference.")
+                if dataset.meta.info.get("control_space") != record_cfg.control_space:
+                    raise ValueError("Cannot resume: recorded control_space is missing or differs from config.")
+                sanity_check_dataset_robot_compatibility(dataset, robot, record_cfg.fps, dataset_features)
+                if robot.cameras:
+                    dataset.start_image_writer()
+            else:
+                # # Create the dataset
+                dataset = LeRobotDataset.create(
+                    repo_id=dataset_name,
+                    fps=record_cfg.fps,
+                    features=dataset_features,
+                    robot_type=robot.name,
+                    use_videos=True,
+                    image_writer_threads=4,
+                )
+                created_path = dataset.meta.root
+                dataset.meta.info["pose_reference"] = "ee"
+                dataset.meta.info["control_space"] = record_cfg.control_space
+            resources.callback(dataset.finalize)
+            resources.callback(dataset.stop_image_writer)
+            if not record_cfg.resume:
+                write_info(dataset.meta.info, dataset.meta.root)
+            # Set the episode metadata buffer size to 1, so that each episode is saved immediately
+            dataset.meta.metadata_buffer_size = record_cfg.save_meta_period
 
-        # Initialize the keyboard listener and rerun visualization
-        _, events = init_keyboard_listener()
-        init_rerun(session_name="recording")
+            # Initialize the keyboard listener and rerun visualization
+            keyboard_listener, events = init_keyboard_listener()
+            if keyboard_listener is not None:
+                resources.callback(keyboard_listener.stop)
+            init_rerun(session_name="recording")
 
-        # Create processor
-        teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
+            # Create processor
+            teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
 
-        robot.connect()
-        reset_to_init_joints(record_cfg, robot, teleop, first_time=True)
-        teleop.connect()
-        # listen the xrclient input
-        stop_signal = threading.Event()
-        threading.Thread(target=listen_xrclient, args=(xr_client, events, stop_signal), daemon=True).start()
+            resources.callback(teleop.disconnect)
+            resources.callback(robot.disconnect)
+            robot.connect(before_gripper_init=lambda: move_to_init_joints(record_cfg, robot))
+            robot.reset_grippers(record_cfg.open_position)
+            zero_ft_after_reset(record_cfg, robot)
+            teleop.connect()
+            # listen the xrclient input
+            stop_signal = threading.Event()
+            listener = threading.Thread(target=listen_xrclient, args=(xr_client, events, stop_signal), daemon=True)
+            listener.start()
+            resources.callback(listener.join, 1.0)
+            resources.callback(stop_signal.set)
 
-        episode_idx = 0
-        events["stop_recording"] = False # ensure stop_recording are reset
-        events["keyboard_interrupt"] = False
-        ensure_events_flag(events, False) # ensure flags are reset
-
-        while episode_idx < record_cfg.num_episodes and not events["stop_recording"]:
-            logging.info(f"====== [RECORD] Recording episode {episode_idx + 1} of {record_cfg.num_episodes} ======")
-            record_loop(
-                robot=robot,
-                events=events,
-                fps=record_cfg.fps,
-                teleop=teleop,
-                teleop_action_processor=teleop_action_processor,
-                robot_action_processor=robot_action_processor,
-                robot_observation_processor=robot_observation_processor,
-                dataset=dataset,
-                control_time_s=record_cfg.episode_time_sec,
-                single_task=record_cfg.task_description,
-                display_data=record_cfg.display,
-            )
-
-            if events["rerecord_episode"]:
-                logging.info("Re-recording episode")
-                events["rerecord_episode"] = False
-                events["exit_early"] = False
-                dataset.clear_episode_buffer()
-                reset_to_init_joints(record_cfg, robot, teleop, first_time=False)
-                continue
-
-            dataset.save_episode()
-
+            episode_idx = 0
+            events["stop_recording"] = False # ensure stop_recording are reset
             ensure_events_flag(events, False) # ensure flags are reset
 
-            # Reset the environment if not stopping or re-recording
-            if not events["stop_recording"] and (episode_idx < record_cfg.num_episodes - 1 or events["rerecord_episode"]):
-                logging.info("Please press the 'B' button on the VR controller to `reset` the environment.")
-                while not xr_client.get_button_state_by_name("B"):
-                    check_keyboard_interrupt(events)
-                    time.sleep(0.1) 
-
-                logging.info("====== [RESET] Resetting the environment ======")
-                logging.info("Please press the 'A' button on the VR controller to end the VR reset.")
-                record_loop(
+            while episode_idx < record_cfg.num_episodes and not events["stop_recording"]:
+                logging.info(f"====== [RECORD] Recording episode {episode_idx + 1} of {record_cfg.num_episodes} ======")
+                run_control_loop(
                     robot=robot,
                     events=events,
                     fps=record_cfg.fps,
@@ -306,27 +296,60 @@ def run_record(record_cfg: RecordConfig):
                     teleop_action_processor=teleop_action_processor,
                     robot_action_processor=robot_action_processor,
                     robot_observation_processor=robot_observation_processor,
-                    control_time_s=record_cfg.reset_time_sec,
+                    dataset=dataset,
+                    control_time_s=record_cfg.episode_time_sec,
                     single_task=record_cfg.task_description,
                     display_data=record_cfg.display,
                 )
 
-                reset_to_init_joints(record_cfg, robot, teleop, first_time=False)
-                logging.info("Please press the 'B' button on the VR controller to start the `next episode`.")
+                if events["rerecord_episode"]:
+                    logging.info("Re-recording episode")
+                    events["rerecord_episode"] = False
+                    events["exit_early"] = False
+                    dataset.clear_episode_buffer()
+                    reset_to_init_joints(record_cfg, robot, teleop)
+                    continue
 
-                while not xr_client.get_button_state_by_name("B"):
-                    check_keyboard_interrupt(events)
-                    time.sleep(0.1)
+                if not dataset.episode_buffer or not dataset.episode_buffer["size"]:
+                    ensure_events_flag(events, False)
+                    continue
+                dataset.save_episode()
 
-            ensure_events_flag(events, False) # ensure flags are reset
-            episode_idx += 1
+                ensure_events_flag(events, False) # ensure flags are reset
 
-        # Clean up
-        logging.info("Stop recording")
-        robot.disconnect()
-        teleop.disconnect()
-        stop_signal.set()
-        dataset.finalize()
+                # Reset the environment if not stopping or re-recording
+                if not events["stop_recording"] and (episode_idx < record_cfg.num_episodes - 1 or events["rerecord_episode"]):
+                    logging.info("Please press the 'B' button on the VR controller to `reset` the environment.")
+                    while not events["stop_recording"] and not xr_client.get_button_state_by_name("B"):
+                        time.sleep(0.1)
+
+                    if events["stop_recording"]:
+                        break
+                    logging.info("====== [RESET] Resetting the environment ======")
+                    logging.info("Please press the 'A' button on the VR controller to end the VR reset.")
+                    run_control_loop(
+                        robot=robot,
+                        events=events,
+                        fps=record_cfg.fps,
+                        teleop=teleop,
+                        teleop_action_processor=teleop_action_processor,
+                        robot_action_processor=robot_action_processor,
+                        robot_observation_processor=robot_observation_processor,
+                        control_time_s=record_cfg.reset_time_sec,
+                        single_task=record_cfg.task_description,
+                        display_data=record_cfg.display,
+                    )
+
+                    if events["stop_recording"]:
+                        break
+                    reset_to_init_joints(record_cfg, robot, teleop)
+                    logging.info("Please press the 'B' button on the VR controller to start the `next episode`.")
+
+                    while not events["stop_recording"] and not xr_client.get_button_state_by_name("B"):
+                        time.sleep(0.1)
+
+                ensure_events_flag(events, False) # ensure flags are reset
+                episode_idx += 1
 
         update_dataset_info(record_cfg, dataset_name, data_version)
         if record_cfg.push_to_hub:
@@ -334,14 +357,14 @@ def run_record(record_cfg: RecordConfig):
 
     except Exception as e:
         logging.info(f"====== [ERROR] {e} ======")
-        dataset_path = Path(HF_LEROBOT_HOME) / dataset_name
-        handle_incomplete_dataset(dataset_path)
+        if created_path is not None and sys.stdin.isatty():
+            handle_incomplete_dataset(created_path)
         sys.exit(1)
 
     except KeyboardInterrupt:
-        logging.info("\n====== [INFO] Ctrl+C detected, cleaning up incomplete dataset... ======")
-        dataset_path = Path(HF_LEROBOT_HOME) / dataset_name
-        handle_incomplete_dataset(dataset_path)
+        logging.info("\n====== [INFO] Recording interrupted by Ctrl+C or the left menu button. ======")
+        if created_path is not None and sys.stdin.isatty():
+            handle_incomplete_dataset(created_path)
         sys.exit(1)
 
 

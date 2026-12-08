@@ -7,56 +7,78 @@ from typing import Dict, Any
 from lerobot_robot_ur import URConfig, UR
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.utils.robot_utils import busy_wait
-from lerobot.utils.utils import log_say
+from lerobot_robot_ur.ur import TCP_AXES
+from scripts.utils.dataset_utils import episode_rows
 
 class ReplayConfig:
     def __init__(self, cfg: Dict[str, Any]):
-        robot = cfg["robot"]
+        self.robot_settings = cfg["robot"]
 
         # global config
         self.dataset_name: str = cfg["dataset_name"]
-        self.episode_idx: str = cfg.get("episode_idx", 0)
+        self.control_space = cfg.get("control_space", "auto")
+        self.episode_idx: int = cfg.get("episode_idx", 0)
         self.debug: bool = cfg.get("debug", False)
 
-        # robot config
-        self.left_robot_ip: str = robot["left_robot_ip"]
-        self.right_robot_ip: str = robot["right_robot_ip"]
-        self.left_gripper_port: str = robot["left_gripper_port"]
-        self.right_gripper_port: str = robot["right_gripper_port"]
-        self.use_gripper: bool = robot["use_gripper"]
-        self.gripper_reverse: bool = robot["gripper_reverse"]
+
+def resolve_replay_mode(names, recorded_mode, requested_mode):
+    fields = set(names)
+    joint = set(UR.action_names("joint"))
+    pose = set(UR.action_names("cartesian"))
+    force = pose | {"left_grip_active", "right_grip_active"}  # Earlier 16-field recordings.
+    delta = {f"{arm}_ee_delta_{axis}" for arm in ("left", "right") for axis in TCP_AXES}
+    legacy = fields == joint | delta
+    if len(fields) != len(names) or (not legacy and fields not in (joint, pose, force)):
+        raise ValueError("Unrecognized UR action fields in dataset.")
+    if recorded_mode is not None and requested_mode not in ("auto", recorded_mode):
+        raise ValueError(f"Dataset was recorded in {recorded_mode}; replay requested {requested_mode}.")
+    mode = recorded_mode if recorded_mode is not None else requested_mode
+    if mode == "auto":
+        if fields not in (joint, force):
+            raise ValueError("Missing recorded control_space. Set replay.control_space to the recording mode.")
+        mode = "joint" if fields == joint else "force"
+    expected = set(UR.action_names(mode))
+    if not legacy and fields != expected and not (mode == "force" and fields == force):
+        raise ValueError(f"Dataset action fields do not match {mode} control.")
+    return mode, legacy
+
 
 def run_replay(replay_cfg: ReplayConfig):
-    episode_idx = replay_cfg.episode_idx
+    dataset = LeRobotDataset(replay_cfg.dataset_name, episodes=[replay_cfg.episode_idx])
+    names = dataset.features["action"]["names"]
+    mode, legacy = resolve_replay_mode(names, dataset.meta.info.get("control_space"), replay_cfg.control_space)
+    actions = dataset.hf_dataset.select_columns("action").select(episode_rows(dataset, replay_cfg.episode_idx))
 
-    robot_config = URConfig(
-        left_robot_ip=replay_cfg.left_robot_ip,
-        right_robot_ip=replay_cfg.right_robot_ip,
-        left_gripper_port=replay_cfg.left_gripper_port,
-        right_gripper_port=replay_cfg.right_gripper_port,
-        use_gripper=replay_cfg.use_gripper,
+    robot_config = URConfig.from_robot_settings(
+        replay_cfg.robot_settings,
         debug=replay_cfg.debug,
-        gripper_reverse=replay_cfg.gripper_reverse
+        control_space=mode,
+        pose_reference=dataset.meta.info.get("pose_reference", "tcp"),
     )
 
     robot = UR(robot_config)
-    robot.connect()
-    dataset = LeRobotDataset(replay_cfg.dataset_name, episodes=[episode_idx])
-    actions = dataset.hf_dataset.select_columns("action")
-    logging.info(f"Replaying episode {episode_idx}")
+    if robot_config.pose_reference not in ("ee", "tcp"):
+        raise ValueError("Unknown pose_reference in dataset metadata.")
+    try:
+        robot.connect()
+        for row in actions:
+            t0 = time.perf_counter()
+            action = dict(zip(names, map(float, row["action"]), strict=True))
+            if "left_grip_active" in action:
+                for arm in ("left", "right"):
+                    action.pop(f"{arm}_grip_active")
+            if legacy and mode != "joint" and not robot.cfg.debug:
+                for arm in ("left", "right"):
+                    delta = [action[f"{arm}_ee_delta_{axis}"] for axis in TCP_AXES]
+                    current = robot.arm[f"{arm}_rtde_r"].getActualTCPPose()
+                    target = robot.apply_delta_pose(current, delta)
+                    for axis, value in zip(TCP_AXES, target):
+                        action[f"{arm}_target_tcp_pose.{axis}"] = value
+            robot.send_action(action)
+            busy_wait(1.0 / dataset.fps - (time.perf_counter() - t0))
+    finally:
+        robot.disconnect()
 
-    for idx in range(dataset.num_frames):
-        t0 = time.perf_counter()
-
-        action = {
-            name: float(actions[idx]["action"][i]) for i, name in enumerate(dataset.features["action"]["names"])
-        }
-
-        robot.send_action(action)
-
-        busy_wait(1.0 / dataset.fps - (time.perf_counter() - t0))
-
-    robot.disconnect()
 
 def main():
     parent_path = Path(__file__).resolve().parent
