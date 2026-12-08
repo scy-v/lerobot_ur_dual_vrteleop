@@ -53,7 +53,7 @@ record:
 
   teleop:
     control_mode: "vrteleop"
-    operator_facing: "opposite_direction"  # opposite_direction swaps hands and adds 180° of world yaw
+    operator_facing: "same_direction"  # same_direction or opposite_direction. The latter swaps hands and adds 180° of world yaw.
     release_pose_update_frames: 4  # Fade pose error across these updates, then hold. 1 locks the current pose immediately.
     scale_factor: [0.7, 0.7, 0.95, 0.95, 0.95, 0.95] # World-frame grip-relative motion: x, y, z, rx, ry, rz (rotation vector)
     R_headset_world: [-90, 0, 90]  # ZYX Euler angles in degrees
