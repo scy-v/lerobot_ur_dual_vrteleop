@@ -63,7 +63,17 @@ def generate_dataset_name(cfg):
         return dataset_name, version_str
 
 
-def update_dataset_info(cfg, dataset_name, version_str):
+def format_duration(seconds):
+    hours, remainder = divmod(max(0, round(seconds)), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h {minutes}m {seconds}s"
+    if minutes:
+        return f"{minutes}m {seconds}s"
+    return f"{seconds}s"
+
+
+def update_dataset_info(cfg, dataset_name, version_str, record_seconds, total_seconds, attempts):
     """
     Append a single-line record to a readme file under info_path.
     Line format:
@@ -72,7 +82,14 @@ def update_dataset_info(cfg, dataset_name, version_str):
     """
     task_description = cfg.task_description
     info_path = Path(cfg.dataset_path).parent
-    user_info = cfg.user_info
+    reset_seconds = max(0.0, total_seconds - record_seconds)
+    count = max(1, attempts)
+    durations = (
+        f"record_time={format_duration(record_seconds)}, reset_time={format_duration(reset_seconds)}, "
+        f"total_time={format_duration(total_seconds)}, avg_record_time={format_duration(record_seconds / count)}, "
+        f"avg_reset_time={format_duration(reset_seconds / count)}"
+    )
+    user_info = f"{cfg.user_info}; {durations}" if cfg.user_info else durations
     info_file = info_path / "dataset_info.txt"
 
     # ====== [COUNT EXISTING VALID LINES] ======

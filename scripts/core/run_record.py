@@ -113,11 +113,11 @@ def handle_incomplete_dataset(dataset_path):
     if dataset_path.exists():
         logging.info(f"====== [WARNING] Detected an incomplete dataset folder: {dataset_path} ======")
         termios.tcflush(sys.stdin, termios.TCIFLUSH)
-        ans = input(f"Keep dataset {dataset_path} with saved episodes? [Y/n] (n moves the whole folder to trash): ").strip().lower()
-        if ans == "n":
-            logging.info(f"====== [DELETE] Removing folder: {dataset_path} ======")
+        ans = input(f"Move the entire dataset folder {dataset_path} to trash? [y/N] ").strip().lower()
+        if ans == "y":
+            logging.info(f"====== [TRASH] Moving folder to trash: {dataset_path} ======")
             send2trash(str(dataset_path))  # send to trash instead of permanent delete
-            logging.info("====== [DONE] Incomplete dataset folder deleted successfully. ======")
+            logging.info("====== [DONE] Incomplete dataset folder moved to trash. ======")
         else:
             logging.info("====== [KEEP] Incomplete dataset folder retained, please check manually. ======")
 
@@ -178,6 +178,10 @@ def run_control_loop(robot, **kwargs):
 
 def run_record(record_cfg: RecordConfig):
     created_path = None
+    session_start = None
+    record_seconds = 0.0
+    attempts = 0
+    info_written = False
     try:
         dataset_name, data_version = generate_dataset_name(record_cfg)
 
@@ -304,21 +308,28 @@ def run_record(record_cfg: RecordConfig):
             events["stop_recording"] = False # ensure stop_recording are reset
             ensure_events_flag(events, False) # ensure flags are reset
 
+            session_start = time.perf_counter()
             while episode_idx < record_cfg.num_episodes and not events["stop_recording"]:
                 logging.info(f"====== [RECORD] Recording episode {episode_idx + 1} of {record_cfg.num_episodes} ======")
-                run_control_loop(
-                    robot=robot,
-                    events=events,
-                    fps=record_cfg.fps,
-                    teleop=teleop,
-                    teleop_action_processor=teleop_action_processor,
-                    robot_action_processor=robot_action_processor,
-                    robot_observation_processor=robot_observation_processor,
-                    dataset=dataset,
-                    control_time_s=record_cfg.episode_time_sec,
-                    single_task=record_cfg.task_description,
-                    display_data=record_cfg.display,
-                )
+                attempt_start = time.perf_counter()
+                attempts += 1
+                try:
+                    run_control_loop(
+                        robot=robot,
+                        events=events,
+                        fps=record_cfg.fps,
+                        teleop=teleop,
+                        teleop_action_processor=teleop_action_processor,
+                        robot_action_processor=robot_action_processor,
+                        robot_observation_processor=robot_observation_processor,
+                        dataset=dataset,
+                        control_time_s=record_cfg.episode_time_sec,
+                        single_task=record_cfg.task_description,
+                        display_data=record_cfg.display,
+                    )
+                finally:
+                    episode_record_seconds = time.perf_counter() - attempt_start
+                    record_seconds += episode_record_seconds
 
                 if events["rerecord_episode"]:
                     logging.info("Re-recording episode")
@@ -331,7 +342,11 @@ def run_record(record_cfg: RecordConfig):
                 if not dataset.episode_buffer or not dataset.episode_buffer["size"]:
                     ensure_events_flag(events, False)
                     continue
+                save_start = time.perf_counter()
                 dataset.save_episode()
+                save_seconds = time.perf_counter() - save_start
+                logging.info("Episode %d saved | record=%.2f s | save=%.2f s",
+                             episode_idx + 1, episode_record_seconds, save_seconds)
 
                 ensure_events_flag(events, False) # ensure flags are reset
 
@@ -369,20 +384,21 @@ def run_record(record_cfg: RecordConfig):
                 ensure_events_flag(events, False) # ensure flags are reset
                 episode_idx += 1
 
-        update_dataset_info(record_cfg, dataset_name, data_version)
+        update_dataset_info(record_cfg, dataset_name, data_version, record_seconds, time.perf_counter() - session_start, attempts)
+        info_written = True
         if record_cfg.push_to_hub:
             dataset.push_to_hub()
 
-    except Exception as e:
-        logging.info(f"====== [ERROR] {e} ======")
+    except (Exception, KeyboardInterrupt) as exc:
+        total_seconds = time.perf_counter() - session_start if session_start is not None else None
+        if isinstance(exc, KeyboardInterrupt):
+            logging.info("\n====== [INFO] Recording interrupted by Ctrl+C or the left menu button. ======")
+        else:
+            logging.info(f"====== [ERROR] {exc} ======")
         if created_path is not None and sys.stdin.isatty():
             handle_incomplete_dataset(created_path)
-        sys.exit(1)
-
-    except KeyboardInterrupt:
-        logging.info("\n====== [INFO] Recording interrupted by Ctrl+C or the left menu button. ======")
-        if created_path is not None and sys.stdin.isatty():
-            handle_incomplete_dataset(created_path)
+        if total_seconds is not None and not info_written and dataset.meta.root.exists():
+            update_dataset_info(record_cfg, dataset_name, data_version, record_seconds, total_seconds, attempts)
         sys.exit(1)
 
 
